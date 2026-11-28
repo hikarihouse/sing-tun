@@ -28,15 +28,17 @@ var (
 )
 
 type NativeTun struct {
-	adapter     *wintun.Adapter
-	options     Options
-	session     wintun.Session
-	readWait    windows.Handle
-	rate        rateJuggler
-	running     sync.WaitGroup
-	closeOnce   sync.Once
-	close       atomic.Int32
-	fwpmSession uintptr
+	adapter                 *wintun.Adapter
+	options                 Options
+	session                 wintun.Session
+	readWait                windows.Handle
+	rate                    rateJuggler
+	running                 sync.WaitGroup
+	closeOnce               sync.Once
+	close                   atomic.Int32
+	fwpmSession             uintptr
+	interfaceAccess         sync.Mutex
+	interfaceChangeListener *winipcfg.InterfaceChangeCallback
 }
 
 func New(options Options) (WinTun, error) {
@@ -69,6 +71,17 @@ func New(options Options) (WinTun, error) {
 		session.End()
 		adapter.Close()
 		return nil, err
+	}
+	if options.AutoRoute {
+		listener, err := winipcfg.RegisterInterfaceChangeCallback(func(_ winipcfg.MibNotificationType, _ *winipcfg.MibIPInterfaceRow) {
+			nativeTun.restoreDefaultRouteOptions()
+		})
+		if err != nil {
+			nativeTun.Close()
+			return nil, E.Cause(err, "register interface change callback")
+		}
+		nativeTun.interfaceChangeListener = listener
+		nativeTun.restoreDefaultRouteOptions()
 	}
 	return nativeTun, nil
 }
@@ -153,6 +166,7 @@ func (t *NativeTun) configure() error {
 		inetIf.OtherStatefulConfigurationSupported = false
 		inetIf.NLMTU = t.options.MTU
 		if t.options.AutoRoute {
+			inetIf.DisableDefaultRoutes = false
 			inetIf.UseAutomaticMetric = false
 			inetIf.Metric = 0
 		}
@@ -172,6 +186,7 @@ func (t *NativeTun) configure() error {
 		inet6If.OtherStatefulConfigurationSupported = false
 		inet6If.NLMTU = t.options.MTU
 		if t.options.AutoRoute {
+			inet6If.DisableDefaultRoutes = false
 			inet6If.UseAutomaticMetric = false
 			inet6If.Metric = 0
 		}
@@ -399,6 +414,65 @@ func (t *NativeTun) configure() error {
 	return nil
 }
 
+// restoreDefaultRouteOptions repairs TUN interface settings that Windows RAS
+// connections can change when they install their own default route.
+func (t *NativeTun) restoreDefaultRouteOptions() {
+	t.interfaceAccess.Lock()
+	defer t.interfaceAccess.Unlock()
+	if t.close.Load() == 1 {
+		return
+	}
+
+	luid := winipcfg.LUID(t.adapter.LUID())
+	if len(t.options.Inet4Address) > 0 {
+		t.restoreDefaultRouteOptionsForFamily(luid, winipcfg.AddressFamily(windows.AF_INET))
+	}
+	if len(t.options.Inet6Address) > 0 {
+		t.restoreDefaultRouteOptionsForFamily(luid, winipcfg.AddressFamily(windows.AF_INET6))
+	}
+}
+
+func (t *NativeTun) restoreDefaultRouteOptionsForFamily(luid winipcfg.LUID, family winipcfg.AddressFamily) {
+	iface, err := luid.IPInterface(family)
+	if err != nil {
+		if t.options.Logger != nil {
+			t.options.Logger.Error(E.Cause(err, "get ", addressFamilyName(family), " TUN interface"))
+		}
+		return
+	}
+	if !defaultRouteOptionsNeedRestore(iface) {
+		return
+	}
+
+	disableDefaultRoutes := iface.DisableDefaultRoutes
+	useAutomaticMetric := iface.UseAutomaticMetric
+	metric := iface.Metric
+	iface.DisableDefaultRoutes = false
+	iface.UseAutomaticMetric = false
+	iface.Metric = 0
+	if err = iface.Set(); err != nil {
+		if t.options.Logger != nil {
+			t.options.Logger.Error(E.Cause(err, "restore ", addressFamilyName(family), " default route options of TUN"))
+		}
+		return
+	}
+	if t.options.Logger != nil {
+		t.options.Logger.Info("restored ", addressFamilyName(family), " default route options of TUN (disable default routes: ",
+			disableDefaultRoutes, ", automatic metric: ", useAutomaticMetric, ", metric: ", metric, ")")
+	}
+}
+
+func defaultRouteOptionsNeedRestore(iface *winipcfg.MibIPInterfaceRow) bool {
+	return iface.DisableDefaultRoutes || iface.UseAutomaticMetric || iface.Metric != 0
+}
+
+func addressFamilyName(family winipcfg.AddressFamily) string {
+	if family == winipcfg.AddressFamily(windows.AF_INET) {
+		return "IPv4"
+	}
+	return "IPv6"
+}
+
 func (t *NativeTun) Read(p []byte) (n int, err error) {
 	t.running.Add(1)
 	defer t.running.Done()
@@ -570,6 +644,12 @@ func (t *NativeTun) Close() error {
 	var err error
 	t.closeOnce.Do(func() {
 		t.close.Store(1)
+		if t.interfaceChangeListener != nil {
+			if err = t.interfaceChangeListener.Unregister(); err != nil && t.options.Logger != nil {
+				t.options.Logger.Error(E.Cause(err, "unregister interface change callback"))
+			}
+			t.interfaceChangeListener = nil
+		}
 		windows.SetEvent(t.readWait)
 		t.running.Wait()
 		t.session.End()
